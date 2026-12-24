@@ -52,7 +52,11 @@ if command -v php >/dev/null 2>&1; then
     log_err "PHP ${PHP_VER} < ${MIN_SAFE_PHP}! Segera jalankan: sudo apt update && sudo apt upgrade"
   fi
 else
-  log_warn "PHP CLI tidak ditemukan."
+  if command -v docker >/dev/null 2>&1; then
+    log_info "PHP CLI native tidak terpasang (mode Docker / Hybrid Reverse Proxy)."
+  else
+    log_warn "PHP CLI tidak ditemukan."
+  fi
 fi
 
 log_section "2. Firewall & Intrusion Prevention Status"
@@ -74,8 +78,24 @@ else
   log_info "CrowdSec belum terpasang / tidak aktif."
 fi
 
-log_section "3. Listening Ports (Pastikan MySQL 3306 hanya di 127.0.0.1)"
+log_section "3. Listening Ports & Docker Firewall Guard"
 ss -tulnp 2>/dev/null || netstat -tulnp 2>/dev/null || true
+
+if command -v docker >/dev/null 2>&1; then
+  echo ""
+  if grep -q "BEGIN UFW AND DOCKER" /etc/ufw/after.rules 2>/dev/null; then
+    log_ok "Proteksi UFW DOCKER-USER aktif di /etc/ufw/after.rules."
+  else
+    log_warn "Docker terpasang tetapi proteksi DOCKER-USER belum ada di /etc/ufw/after.rules!"
+  fi
+  docker_exposed="$($SUDO docker ps --format '{{.Names}}: {{.Ports}}' 2>/dev/null | grep '0.0.0.0:' || true)"
+  if [[ -n "$docker_exposed" ]]; then
+    log_warn "Container berikut bind ke 0.0.0.0 (pertimbangkan bind ke 127.0.0.1 di mode hybrid):"
+    echo "$docker_exposed"
+  else
+    log_ok "Tidak ada container Docker yang terekspos langsung ke 0.0.0.0."
+  fi
+fi
 
 log_section "4. SSL Certificate Expiry (Let's Encrypt)"
 if [[ -d /etc/letsencrypt/live ]]; then

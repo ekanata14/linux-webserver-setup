@@ -20,6 +20,7 @@ PMA_SHA256="57881348297c4412f86c410547cf76b4d8a236574dd2c6b7d6a2beebe7fc44e3"
 
 # --- Default Options ----------------------------------------------------------
 MODE="auto"            # auto | server | wsl
+STACK="native"         # native | docker-proxy | full
 INSTALL_PMA="auto"     # auto (false on server, true on wsl) | true | false
 INSTALL_NVM="true"
 DOMAIN=""
@@ -44,16 +45,21 @@ usage() {
 Usage: ./setup.sh [OPTIONS]
 
 Options:
-  --mode <server|wsl>       Target environment (default: auto-detect)
-  --with-phpmyadmin         Install phpMyAdmin ${PMA_VERSION} (protected with Basic Auth in server mode)
-  --no-phpmyadmin           Skip phpMyAdmin installation
-  --no-nvm                  Skip NVM & Node.js installation
-  --domain <domain>         Domain name for Nginx server_name & optional Certbot HTTPS
-  --email <email>           Email for Let's Encrypt Certbot (requires --domain)
-  --ssh-port <port>         SSH port to allow in UFW firewall (default: 22)
-  -h, --help                Show this help message
+  --mode <server|wsl>             Target environment (default: auto-detect)
+  --stack <native|docker-proxy|full>
+                                  native       : PHP 8.5 + Nginx + MySQL + Composer + NVM (default)
+                                  docker-proxy : Hybrid Ringan (Nginx Host Proxy + Docker CE + OS Hardening)
+                                  full         : Native stack + Docker CE
+  --with-phpmyadmin               Install phpMyAdmin ${PMA_VERSION} (protected with Basic Auth in server mode)
+  --no-phpmyadmin                 Skip phpMyAdmin installation
+  --no-nvm                        Skip NVM & Node.js installation
+  --domain <domain>               Domain name for Nginx server_name & optional Certbot HTTPS
+  --email <email>                 Email for Let's Encrypt Certbot (requires --domain)
+  --ssh-port <port>               SSH port to allow in UFW firewall (default: 22)
+  -h, --help                      Show this help message
 
 Examples:
+  ./setup.sh --mode server --stack docker-proxy --domain example.com --email admin@example.com
   ./setup.sh --mode server --domain example.com --email admin@example.com
   ./setup.sh --mode wsl --with-phpmyadmin
 EOF
@@ -65,6 +71,11 @@ parse_args() {
       --mode)
         [[ -n "${2:-}" ]] || { log_err "--mode requires a value (server|wsl)"; exit 1; }
         MODE="$2"
+        shift 2
+        ;;
+      --stack)
+        [[ -n "${2:-}" ]] || { log_err "--stack requires a value (native|docker-proxy|full)"; exit 1; }
+        STACK="$2"
         shift 2
         ;;
       --with-phpmyadmin)
@@ -117,6 +128,16 @@ parse_args() {
   if [[ "$MODE" != "server" && "$MODE" != "wsl" ]]; then
     log_err "Invalid mode '$MODE'. Choose 'server' or 'wsl'."
     exit 1
+  fi
+
+  if [[ "$STACK" != "native" && "$STACK" != "docker-proxy" && "$STACK" != "full" ]]; then
+    log_err "Invalid stack '$STACK'. Choose 'native', 'docker-proxy', or 'full'."
+    exit 1
+  fi
+
+  if [[ "$STACK" == "docker-proxy" ]]; then
+    INSTALL_PMA="false"
+    INSTALL_NVM="false"
   fi
 
   if [[ "$INSTALL_PMA" == "auto" ]]; then
@@ -319,6 +340,22 @@ PMA_WSL
     fi
   fi
 
+  local php_location_block=""
+  local try_files_target="\$uri \$uri/ =404"
+  if [[ "$STACK" != "docker-proxy" ]]; then
+    try_files_target="\$uri \$uri/ /index.php?\$query_string"
+    php_location_block=$(cat << EOF
+    location ~ \.php$ {
+        try_files \$uri =404;
+        include snippets/fastcgi-php.conf;
+        fastcgi_pass unix:/run/php/php${PHP_SERIES}-fpm.sock;
+        # Defense-in-depth terhadap request smuggling FastCGI (CVE-2026-129289)
+        fastcgi_keep_conn off;
+    }
+EOF
+)
+  fi
+
   $SUDO tee /etc/nginx/sites-available/default > /dev/null << EOF
 server {
     listen 80 default_server;
@@ -332,7 +369,7 @@ server {
 
     location / {
         limit_req zone=general_limit burst=60 nodelay;
-        try_files \$uri \$uri/ /index.php?\$query_string;
+        try_files ${try_files_target};
     }
 
     # Blokir akses file tersembunyi (.env, .git, .htaccess) kecuali ACME challenge
@@ -356,18 +393,55 @@ server {
 
 ${pma_block}
 
-    location ~ \.php$ {
-        try_files \$uri =404;
-        include snippets/fastcgi-php.conf;
-        fastcgi_pass unix:/run/php/php${PHP_SERIES}-fpm.sock;
-        # Defense-in-depth terhadap request smuggling FastCGI (CVE-2026-129289)
-        fastcgi_keep_conn off;
-    }
+${php_location_block}
 }
 EOF
 
   $SUDO nginx -t
   service_restart nginx
+}
+
+# --- 3b. Docker Engine & Hardening (docker-proxy / full) ----------------------
+install_docker() {
+  if [[ "$STACK" != "docker-proxy" && "$STACK" != "full" ]]; then
+    return
+  fi
+
+  log_info "Memasang Docker Engine & Docker Compose Plugin (repository resmi Docker)..."
+  for pkg in docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc; do
+    $SUDO apt-get remove -y "$pkg" >/dev/null 2>&1 || true
+  done
+
+  $SUDO install -m 0755 -d /etc/apt/keyrings
+  $SUDO curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  $SUDO chmod a+r /etc/apt/keyrings/docker.asc
+
+  local arch codename
+  arch="$(dpkg --print-architecture)"
+  codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+  echo "deb [arch=${arch} signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu ${codename} stable" | \
+    $SUDO tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+  $SUDO apt-get update
+  $SUDO apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+  # Hardening Docker Daemon: log rotation, no-new-privileges, live-restore
+  $SUDO mkdir -p /etc/docker
+  $SUDO tee /etc/docker/daemon.json > /dev/null << 'EOF'
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  },
+  "no-new-privileges": true,
+  "live-restore": true
+}
+EOF
+
+  service_restart docker
+  log_ok "Docker $(docker --version | awk '{print $3}' | tr -d ',') terpasang dan terhardening."
+  log_warn "Demi keamanan, user '${TARGET_USER}' tidak otomatis dimasukkan ke grup docker (setara root). Jika perlu: sudo usermod -aG docker ${TARGET_USER}"
 }
 
 # --- 4. MySQL & Database Hardening --------------------------------------------
@@ -527,12 +601,35 @@ harden_server_os() {
 
   log_info "[9/9] Menerapkan hardening OS, Firewall (UFW), Fail2Ban, Auto-Patch, & SSH..."
 
-  # A. UFW Firewall
+  # A. UFW Firewall (+ proteksi DOCKER-USER agar Docker tidak bypass UFW)
   $SUDO apt-get install -y ufw
   $SUDO ufw default deny incoming
   $SUDO ufw default allow outgoing
   $SUDO ufw allow "${SSH_PORT}/tcp" comment 'SSH'
   $SUDO ufw allow 'Nginx Full' comment 'HTTP/HTTPS'
+
+  if [[ "$STACK" == "docker-proxy" || "$STACK" == "full" ]]; then
+    if [[ -f /etc/ufw/after.rules ]] && ! grep -q "BEGIN UFW AND DOCKER" /etc/ufw/after.rules; then
+      log_info "Menambahkan proteksi DOCKER-USER pada /etc/ufw/after.rules (anti UFW bypass)..."
+      $SUDO tee -a /etc/ufw/after.rules > /dev/null << 'EOF'
+
+# BEGIN UFW AND DOCKER
+*filter
+:ufw-user-forward - [0:0]
+:DOCKER-USER - [0:0]
+-A DOCKER-USER -j ufw-user-forward
+-A DOCKER-USER -j RETURN -s 10.0.0.0/8
+-A DOCKER-USER -j RETURN -s 172.16.0.0/12
+-A DOCKER-USER -j RETURN -s 192.168.0.0/16
+-A DOCKER-USER -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -d 192.168.0.0/16 -j DROP
+-A DOCKER-USER -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -d 10.0.0.0/8 -j DROP
+-A DOCKER-USER -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -d 172.16.0.0/12 -j DROP
+COMMIT
+# END UFW AND DOCKER
+EOF
+    fi
+  fi
+
   $SUDO ufw --force enable
 
   # B. Fail2Ban
@@ -563,7 +660,7 @@ EOF
   echo 'unattended-upgrades unattended-upgrades/enable_auto_updates boolean true' | $SUDO debconf-set-selections
   $SUDO dpkg-reconfigure -f noninteractive unattended-upgrades
 
-  if [[ -f /etc/apt/apt.conf.d/50unattended-upgrades ]] && ! grep -q "LP-PPA-ondrej-php" /etc/apt/apt.conf.d/50unattended-upgrades; then
+  if [[ "$STACK" != "docker-proxy" ]] && [[ -f /etc/apt/apt.conf.d/50unattended-upgrades ]] && ! grep -q "LP-PPA-ondrej-php" /etc/apt/apt.conf.d/50unattended-upgrades; then
     $SUDO sed -i '/Unattended-Upgrade::Allowed-Origins {/a \        "LP-PPA-ondrej-php:${distro_codename}";' /etc/apt/apt.conf.d/50unattended-upgrades
   fi
 
@@ -622,6 +719,11 @@ save_credentials() {
 ============================================================
 Generated : $(date)
 Mode      : ${MODE}
+Stack     : ${STACK}
+EOF
+
+  if [[ "$STACK" != "docker-proxy" ]]; then
+    cat << EOF >> "$cred_file"
 PHP       : $(php -v | head -n 1)
 
 [ MYSQL (Bind: 127.0.0.1) ]
@@ -631,6 +733,7 @@ App Database  : ${DB_APP_NAME}
 App User      : ${DB_APP_USER}
 App Password  : ${DB_APP_PASS}
 EOF
+  fi
 
   if [[ "$INSTALL_PMA" == "true" ]]; then
     cat << EOF >> "$cred_file"
@@ -653,12 +756,23 @@ EOF
   echo -e "${GREEN}Instalasi Selesai!${NC}"
   echo "============================================================"
   echo -e "Mode             : ${YELLOW}${MODE}${NC}"
-  echo -e "PHP Version      : ${YELLOW}$(php -r 'echo PHP_VERSION;')${NC}"
+  echo -e "Stack            : ${YELLOW}${STACK}${NC}"
+  if [[ "$STACK" != "docker-proxy" ]]; then
+    echo -e "PHP Version      : ${YELLOW}$(php -r 'echo PHP_VERSION;')${NC}"
+    echo -e "Composer         : ${YELLOW}$(composer --version --no-ansi | awk '{print $3}')${NC}"
+  fi
+  if [[ "$STACK" == "docker-proxy" || "$STACK" == "full" ]]; then
+    echo -e "Docker           : ${YELLOW}$(docker --version)${NC}"
+    echo -e "Docker Compose   : ${YELLOW}$(docker compose version)${NC}"
+  fi
   echo -e "Nginx            : ${YELLOW}$(nginx -v 2>&1)${NC}"
-  echo -e "Composer         : ${YELLOW}$(composer --version --no-ansi | awk '{print $3}')${NC}"
   echo -e "Credentials File : ${YELLOW}${cred_file}${NC} (permission 600)"
-  if [[ "$INSTALL_NVM" == "true" ]]; then
+  if [[ "$INSTALL_NVM" == "true" && "$STACK" != "docker-proxy" ]]; then
     echo -e "NVM / Node.js    : Jalankan 'source ~/.bashrc' untuk mengaktifkan nvm & node LTS"
+  fi
+  if [[ "$STACK" == "docker-proxy" ]]; then
+    echo -e "Tips Hybrid      : Bind container port ke 127.0.0.1 (mis. -p 127.0.0.1:8081:80)"
+    echo -e "                   lalu jalankan: sudo ./scripts/add-site.sh --domain <domain> --proxy-port 8081"
   fi
   echo "============================================================"
 }
@@ -667,12 +781,17 @@ main() {
   parse_args "$@"
   setup_privileges
   install_prerequisites
-  install_php
+  if [[ "$STACK" != "docker-proxy" ]]; then
+    install_php
+  fi
   install_nginx
-  install_mysql
-  install_composer
-  install_nvm_node
-  install_phpmyadmin
+  install_docker
+  if [[ "$STACK" != "docker-proxy" ]]; then
+    install_mysql
+    install_composer
+    install_nvm_node
+    install_phpmyadmin
+  fi
   configure_permissions
   harden_server_os
   save_credentials

@@ -12,6 +12,7 @@ EMAIL=""
 WEB_BASE="/var/www"
 DOC_SUBDIR="public" # Default Laravel/modern framework; gunakan "." jika root langsung
 DEPLOY_USER=""
+PROXY_PORT=""       # Jika diisi, membuat Nginx reverse proxy ke container Docker (127.0.0.1:<port>)
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -30,30 +31,38 @@ Usage: ./scripts/add-site.sh --domain <domain> [OPTIONS]
 
 Options:
   --domain <domain>       Nama domain (wajib), misal: app.example.com
-  --user <username>       Nama deploy user (default: otomatis dari domain)
-  --doc-root <subdir>     Subdirektori public (default: public; pakai "." untuk root)
+  --proxy-port <port>     Mode Hybrid Docker: arahkan vhost ke http://127.0.0.1:<port>
+  --user <username>       Nama deploy user untuk mode PHP native (default: otomatis)
+  --doc-root <subdir>     Subdirektori public untuk mode PHP native (default: public; pakai "." untuk root)
   --email <email>         Email untuk aktivasi SSL Let's Encrypt (Certbot)
   -h, --help              Tampilkan bantuan
 
-Example:
+Examples:
   sudo ./scripts/add-site.sh --domain api.example.com --email admin@example.com
+  sudo ./scripts/add-site.sh --domain app.example.com --proxy-port 8081 --email admin@example.com
 EOF
 }
 
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --domain)   DOMAIN="${2:-}"; shift 2 ;;
-      --user)     DEPLOY_USER="${2:-}"; shift 2 ;;
-      --doc-root) DOC_SUBDIR="${2:-}"; shift 2 ;;
-      --email)    EMAIL="${2:-}"; shift 2 ;;
-      -h|--help)  usage; exit 0 ;;
-      *)          log_err "Opsi tidak dikenal: $1"; usage; exit 1 ;;
+      --domain)     DOMAIN="${2:-}"; shift 2 ;;
+      --proxy-port) PROXY_PORT="${2:-}"; shift 2 ;;
+      --user)       DEPLOY_USER="${2:-}"; shift 2 ;;
+      --doc-root)   DOC_SUBDIR="${2:-}"; shift 2 ;;
+      --email)      EMAIL="${2:-}"; shift 2 ;;
+      -h|--help)    usage; exit 0 ;;
+      *)            log_err "Opsi tidak dikenal: $1"; usage; exit 1 ;;
     esac
   done
 
   if [[ -z "$DOMAIN" ]] || ! [[ "$DOMAIN" =~ ^[a-zA-Z0-9.-]+$ ]]; then
     log_err "Domain wajib diisi dan hanya boleh berisi huruf, angka, titik, atau tanda hubung."
+    exit 1
+  fi
+
+  if [[ -n "$PROXY_PORT" ]] && { ! [[ "$PROXY_PORT" =~ ^[0-9]+$ ]] || (( PROXY_PORT < 1 || PROXY_PORT > 65535 )); }; then
+    log_err "Port proxy tidak valid: $PROXY_PORT"
     exit 1
   fi
 
@@ -187,6 +196,47 @@ EOF
   $SUDO systemctl reload nginx
 }
 
+configure_nginx_proxy_vhost() {
+  local vhost="/etc/nginx/sites-available/${DOMAIN}"
+
+  log_info "Membuat Nginx reverse-proxy vhost di ${vhost} -> 127.0.0.1:${PROXY_PORT}..."
+  $SUDO tee "$vhost" > /dev/null << EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${DOMAIN};
+
+    include snippets/security-headers.conf;
+
+    access_log /var/log/nginx/${DOMAIN}-access.log;
+    error_log  /var/log/nginx/${DOMAIN}-error.log;
+
+    location ~ /\.(?!well-known).* {
+        deny all;
+        access_log off;
+        log_not_found off;
+    }
+
+    location / {
+        limit_req zone=general_limit burst=60 nodelay;
+        proxy_pass http://127.0.0.1:${PROXY_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 60s;
+    }
+}
+EOF
+
+  $SUDO ln -sf "$vhost" "/etc/nginx/sites-enabled/${DOMAIN}"
+  $SUDO nginx -t
+  $SUDO systemctl reload nginx
+}
+
 setup_ssl() {
   if [[ -z "$EMAIL" ]]; then
     return
@@ -205,13 +255,18 @@ setup_ssl() {
 main() {
   parse_args "$@"
   require_root
-  create_deploy_user
-  setup_directories
-  configure_fpm_pool
-  configure_nginx_vhost
-  setup_ssl
-
-  log_ok "Site '${DOMAIN}' berhasil dibuat dengan user '${DEPLOY_USER}' dan PHP-FPM pool terisolasi."
+  if [[ -n "$PROXY_PORT" ]]; then
+    configure_nginx_proxy_vhost
+    setup_ssl
+    log_ok "Reverse-proxy vhost '${DOMAIN}' -> http://127.0.0.1:${PROXY_PORT} berhasil dibuat."
+  else
+    create_deploy_user
+    setup_directories
+    configure_fpm_pool
+    configure_nginx_vhost
+    setup_ssl
+    log_ok "Site '${DOMAIN}' berhasil dibuat dengan user '${DEPLOY_USER}' dan PHP-FPM pool terisolasi."
+  fi
 }
 
 main "$@"

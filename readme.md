@@ -1,64 +1,195 @@
-# Linux Web Server & PHP 8.5 Hardened Setup
+# Linux Web Server Setup (PHP 8.5 CVE-Patched & Hybrid Docker)
 
-Script instalasi otomatis untuk **Ubuntu 22.04 / 24.04 LTS** (mendukung **Production VPS/Server** maupun **WSL2 Development**) dengan fokus pada **PHP 8.5 versi terbaru (CVE-patched)** dan **security hardening** sejak instalasi awal.
+Script instalasi dan *security hardening* otomatis untuk **Ubuntu 22.04 / 24.04 LTS** (Production Server maupun WSL2) dengan pilihan arsitektur **Native PHP 8.5**, **Hybrid Ringan (Nginx Host + Docker)**, atau **Full Stack**.
 
-## Stack yang Terpasang
+---
 
-- **PHP 8.5** (`php8.5-fpm`, `cli`, `mysql`, `xml`, `curl`, `zip`, `mbstring`, `bcmath`, `intl`, `gd`, `opcache`) melalui PPA `ppa:ondrej/php`, disertai pengecekan versi minimal `>= 8.5.14` (menutup CVE kritikal 2026 seperti CVE-2026-151113, CVE-2026-128988, dan CVE-2026-129289).
-- **Nginx** dengan `server_tokens off`, security headers, rate limiting, pemblokiran akses file sensitif (`.env`, `.git`, `composer.*`, dll.), pemblokiran eksekusi PHP di folder upload/storage, dan `fastcgi_keep_conn off`.
-- **MySQL Server** yang terikat hanya ke `127.0.0.1`, password acak kuat, user database aplikasi terpisah (`app_user`), serta pembersihan user anonim & database `test`.
-- **Composer** dengan verifikasi checksum **SHA-384** resmi.
-- **NVM (`v0.42.0`) & Node.js LTS** (opsional dengan `--no-nvm`).
-- **phpMyAdmin `5.2.3`** (opsional; nonaktif secara default di mode `server`, aktif di mode `wsl`, terverifikasi **SHA-256**, dan diproteksi HTTP Basic Auth + Rate Limit di `/pma-admin` pada mode `server`).
-- **Hardening Server (Mode `server`)**: UFW Firewall, Fail2Ban (`sshd`, `nginx-http-auth`, `nginx-botsearch`, `nginx-limit-req`), `unattended-upgrades` (termasuk origin `LP-PPA-ondrej-php`), SSH hardening aman, Kernel `sysctl`, dan Certbot HTTPS.
+## Ringkasan Opsi Stack (`--stack`)
 
-## Cara Penggunaan
+| Komponen | `native` *(default)* | `docker-proxy` *(Hybrid Ringan)* | `full` |
+| --- | :---: | :---: | :---: |
+| **Nginx** (Hardened + Security Headers + Rate Limit) | ✅ | ✅ *(Reverse Proxy)* | ✅ |
+| **PHP 8.5-FPM** (`>= 8.5.14`, CVE-patched + `99-security.ini`) | ✅ | ❌ *(di container)* | ✅ |
+| **MySQL Server** (`127.0.0.1`, password acak kuat) | ✅ | ❌ *(di container)* | ✅ |
+| **Composer** (SHA-384 verified) & **NVM `v0.42.0` + Node LTS** | ✅ | ❌ *(di container)* | ✅ |
+| **phpMyAdmin `5.2.3`** (SHA-256 verified, opsional) | Opsional | ❌ | Opsional |
+| **Docker Engine & Compose Plugin** (`daemon.json` hardened) | ❌ | ✅ | ✅ |
+| **UFW `DOCKER-USER` Anti-Bypass Guard** | ❌ | ✅ | ✅ |
+| **OS Hardening** (UFW, Fail2Ban, Unattended-Upgrades, SSH, Sysctl, Certbot) | ✅ *(mode `server`)* | ✅ *(mode `server`)* | ✅ *(mode `server`)* |
+
+---
+
+## 1. Instalasi Awal
 
 ```bash
-chmod +x setup.sh
+git clone https://github.com/ekanata14/linux-webserver-setup.git
+cd linux-webserver-setup
+chmod +x setup.sh scripts/*.sh
+```
 
-# 1. Mode otomatis (mendeteksi Server vs WSL2)
-./setup.sh
+### Contoh Skenario Instalasi
 
-# 2. Mode Production Server + Domain + HTTPS Certbot
-./setup.sh --mode server --domain example.com --email admin@example.com
+#### A. Hybrid Ringan — Nginx Reverse Proxy + Docker *(Rekomendasi Container)*
+Host hanya menjalankan Nginx (reverse proxy + SSL), Docker Engine, dan firewall/hardening OS. PHP, database, dan Node.js dijalankan di dalam container:
+```bash
+./setup.sh --mode server --stack docker-proxy --domain example.com --email admin@example.com
+```
 
-# 3. Mode Production Server dengan phpMyAdmin (terproteksi Basic Auth di /pma-admin)
+#### B. Native Server Production — PHP 8.5 + Nginx + MySQL + Certbot
+```bash
+./setup.sh --mode server --stack native --domain example.com --email admin@example.com
+```
+
+#### C. Native Server tanpa Domain + phpMyAdmin Terproteksi
+phpMyAdmin dipasang di `/pma-admin` dengan HTTP Basic Auth + Rate Limiting:
+```bash
 ./setup.sh --mode server --with-phpmyadmin
+```
 
-# 4. Mode WSL2 / Development Lokal
+#### D. Full Stack — Native PHP 8.5 + Docker Engine
+```bash
+./setup.sh --mode server --stack full --domain example.com --email admin@example.com
+```
+
+#### E. WSL2 / Development Lokal
+Mengaktifkan phpMyAdmin di `/phpmyadmin` dan melewati UFW/Fail2Ban/SSH hardening:
+```bash
 ./setup.sh --mode wsl
 ```
 
-### Opsi CLI
+---
+
+### Daftar Lengkap Opsi CLI [`setup.sh`](setup.sh)
+
+| Opsi | Nilai / Default | Keterangan |
+| --- | --- | --- |
+| `--mode` | `auto` \| `server` \| `wsl` | Target lingkungan (`auto` mendeteksi otomatis via `/proc/version`) |
+| `--stack` | `native` \| `docker-proxy` \| `full` | Pilih stack host (`native` adalah default) |
+| `--domain` | `<domain>` | Mengatur `server_name` Nginx & target SSL Certbot |
+| `--email` | `<email>` | Email untuk penerbitan SSL Let's Encrypt otomatis (butuh `--domain`) |
+| `--with-phpmyadmin` | *(flag)* | Memasang phpMyAdmin `5.2.3` (nonaktif default di `server`, aktif di `wsl`, otomatis nonaktif di `docker-proxy`) |
+| `--no-phpmyadmin` | *(flag)* | Melewati instalasi phpMyAdmin |
+| `--no-nvm` | *(flag)* | Melewati instalasi NVM & Node.js LTS |
+| `--ssh-port` | `22` | Port SSH yang dibuka di UFW firewall |
+| `-h`, `--help` | *(flag)* | Menampilkan ringkasan bantuan |
+
+> Setelah instalasi `native`/`full` selesai, jalankan `source ~/.bashrc` agar perintah `nvm`, `node`, dan `npm` aktif, lalu cek kredensial di `~/.server_credentials` (`chmod 600`).
+
+---
+
+## 2. Script Tambahan (`scripts/`)
+
+### A. Tambah Domain / Website Baru — [`scripts/add-site.sh`](scripts/add-site.sh)
+
+Mendukung dua mode: **Hybrid Docker Reverse Proxy** dan **Native PHP 8.5 Terisolasi**.
+
+```bash
+# Mode Hybrid Docker: arahkan domain ke container di 127.0.0.1:8081 + SSL Certbot
+sudo ./scripts/add-site.sh --domain app.example.com --proxy-port 8081 --email admin@example.com
+
+# Mode Native PHP 8.5 (Laravel / framework dengan folder public/)
+sudo ./scripts/add-site.sh --domain api.example.com --email admin@example.com
+
+# Mode Native PHP 8.5 (tanpa subfolder public/)
+sudo ./scripts/add-site.sh --domain web.example.com --doc-root . --email admin@example.com
+```
 
 | Opsi | Keterangan |
 | --- | --- |
-| `--mode <server\|wsl>` | Pilih mode target (`auto` mendeteksi otomatis via `/proc/version`) |
-| `--with-phpmyadmin` | Pasang phpMyAdmin `5.2.3` (SHA-256 verified) |
-| `--no-phpmyadmin` | Lewati instalasi phpMyAdmin |
-| `--no-nvm` | Lewati instalasi NVM & Node.js |
-| `--domain <domain>` | Set `server_name` Nginx & jalankan Certbot jika `--email` diisi |
-| `--email <email>` | Email untuk SSL Let's Encrypt Certbot |
-| `--ssh-port <port>` | Port SSH yang dibuka di UFW (default: `22`) |
-| `-h, --help` | Tampilkan bantuan |
+| `--domain <domain>` | Nama domain *(wajib)* |
+| `--proxy-port <port>` | Mode Hybrid Docker: buat Nginx reverse proxy ke `http://127.0.0.1:<port>` (mendukung WebSocket) |
+| `--user <username>` | Nama deploy user untuk mode PHP native *(default: `site_<domain>`)* |
+| `--doc-root <subdir>` | Subdirektori web root untuk mode PHP native *(default: `public`, gunakan `.` untuk root)* |
+| `--email <email>` | Aktifkan SSL Let's Encrypt otomatis via Certbot |
 
-## Lokasi File Penting
+---
 
-- Kredensial hasil generate: `~/.server_credentials` (`chmod 600`)
-- Konfigurasi keamanan PHP-FPM: `/etc/php/8.5/fpm/conf.d/99-security.ini`
-- Konfigurasi keamanan Nginx: `/etc/nginx/conf.d/99-security.conf` & `/etc/nginx/snippets/security-headers.conf`
-- Konfigurasi keamanan MySQL: `/etc/mysql/mysql.conf.d/99-security.cnf`
-- Jail Fail2Ban: `/etc/fail2ban/jail.d/server-hardening.local`
+### B. WAF & Cloudflare Origin Lockdown — [`scripts/waf-cloudflare.sh`](scripts/waf-cloudflare.sh)
 
-## Script Keamanan Tambahan (`scripts/`)
+```bash
+# Kunci UFW port 80/443 hanya ke IP resmi Cloudflare + set real_ip Nginx + cron mingguan
+sudo ./scripts/waf-cloudflare.sh --cloudflare-lockdown --install-cron
 
-| Script | Fungsi | Contoh Penggunaan |
-| --- | --- | --- |
-| `scripts/add-site.sh` | Isolasi aplikasi per domain (deploy user terpisah, PHP 8.5 FPM pool + `open_basedir`, Nginx vhost + Certbot) | `sudo ./scripts/add-site.sh --domain app.example.com --email admin@example.com` |
-| `scripts/waf-cloudflare.sh` | Kunci UFW port 80/443 hanya ke IP Cloudflare (`--cloudflare-lockdown`) & pasang ModSecurity + OWASP CRS (`--modsecurity`) | `sudo ./scripts/waf-cloudflare.sh --cloudflare-lockdown --install-cron` |
-| `scripts/setup-crowdsec.sh` | Pasang CrowdSec IDS/IPS + `crowdsec-nginx-bouncer` + alert Telegram | `sudo ./scripts/setup-crowdsec.sh --telegram-token "<TOKEN>" --telegram-chat "<CHAT_ID>"` |
-| `scripts/backup-encrypted.sh` | Backup otomatis terenkripsi AES-256 via Restic (MySQL dump + `/var/www` + `/etc/nginx` + `/etc/php`) | `sudo ./scripts/backup-encrypted.sh --init --install-cron` |
-| `scripts/security-audit.sh` | Audit berkala: cek PHP 8.5 CVE, port terbuka, firewall/IDS, masa aktif SSL, `composer audit`, `npm audit`, dan Lynis | `sudo ./scripts/security-audit.sh` |
+# Pasang ModSecurity v3 + OWASP CRS (mode uji DetectionOnly terlebih dahulu)
+sudo ./scripts/waf-cloudflare.sh --modsecurity
 
-> **Catatan Laravel / Process:** Di mode `server`, fungsi `exec`, `shell_exec`, `system`, `proc_open`, dll. dinonaktifkan di PHP-FPM demi mencegah webshell RCE. Jika aplikasi Anda membutuhkan `proc_open` (misalnya beberapa package queue/backup), sesuaikan `disable_functions` di `/etc/php/8.5/fpm/conf.d/99-security.ini` lalu restart `php8.5-fpm`.
+# Aktifkan blocking penuh ModSecurity (setelah memastikan tidak ada false positive)
+sudo ./scripts/waf-cloudflare.sh --modsecurity --enforce
+```
+
+| Opsi | Keterangan |
+| --- | --- |
+| `--cloudflare-lockdown` | Membatasi UFW port 80/443 hanya untuk IP Cloudflare & mengaktifkan `CF-Connecting-IP` di Nginx |
+| `--install-cron` | Memasang cron mingguan (`/etc/cron.d/cloudflare-ufw-sync`) untuk sinkronisasi IP Cloudflare |
+| `--modsecurity` | Memasang `libnginx-mod-http-modsecurity` + `modsecurity-crs` |
+| `--enforce` | Mengubah `SecRuleEngine` dari `DetectionOnly` menjadi `On` |
+
+---
+
+### C. CrowdSec IDS/IPS — [`scripts/setup-crowdsec.sh`](scripts/setup-crowdsec.sh)
+
+```bash
+# Tanpa Telegram alert (tetap mendeteksi & memblokir IP penyerang otomatis)
+sudo ./scripts/setup-crowdsec.sh
+
+# Dengan notifikasi Telegram real-time saat ada IP yang di-ban
+sudo ./scripts/setup-crowdsec.sh --telegram-token "<BOT_TOKEN>" --telegram-chat "<CHAT_ID>"
+```
+
+| Opsi | Keterangan |
+| --- | --- |
+| `--telegram-token <token>` | Token bot Telegram *(opsional)* |
+| `--telegram-chat <chat_id>` | Chat ID tujuan notifikasi *(opsional)* |
+
+---
+
+### D. Backup Terenkripsi (Restic AES-256) — [`scripts/backup-encrypted.sh`](scripts/backup-encrypted.sh)
+
+Mem-backup MySQL (`mysqldump --single-transaction`), `/var/www`, `/etc/nginx`, `/etc/php`, dan `/etc/letsencrypt` dengan retensi **7 harian, 4 mingguan, 6 bulanan**.
+
+```bash
+# Backup lokal terenkripsi (/var/backups/restic-repo) + cron harian jam 02:00
+sudo ./scripts/backup-encrypted.sh --init --install-cron
+
+# Backup via SFTP ke server cadangan lain
+sudo ./scripts/backup-encrypted.sh --repo "sftp:user@backup-host:/home/user/restic-repo" --init --install-cron
+
+# Backup ke S3 / Cloudflare R2
+sudo ./scripts/backup-encrypted.sh --repo "s3:https://s3.ap-southeast-1.amazonaws.com/bucket/srv" --init --install-cron
+```
+
+| Opsi | Keterangan |
+| --- | --- |
+| `--repo <target>` | Lokasi repo Restic: path lokal *(default: `/var/backups/restic-repo`)*, `sftp:...`, atau `s3:...` |
+| `--init` | Inisialisasi repo baru & generate `RESTIC_PASSWORD` ke `/root/.restic_env` (`chmod 600`) |
+| `--install-cron` | Pasang jadwal backup otomatis harian jam `02:00` |
+
+> **Penting:** Simpan salinan `/root/.restic_env` di luar server (misal password manager). Tanpa `RESTIC_PASSWORD`, backup tidak dapat di-restore.
+
+---
+
+### E. Audit Keamanan & CVE Scanner — [`scripts/security-audit.sh`](scripts/security-audit.sh)
+
+```bash
+# Audit lengkap (PHP 8.5 CVE, UFW/DOCKER-USER, Fail2Ban, CrowdSec, SSL, Composer/NPM audit, Lynis)
+sudo ./scripts/security-audit.sh
+
+# Audit cepat tanpa Lynis
+sudo ./scripts/security-audit.sh --no-lynis
+```
+
+---
+
+## 3. Lokasi File Penting & Catatan Keamanan
+
+- **Kredensial hasil instalasi**: `~/.server_credentials` (`chmod 600`)
+- **Hardening PHP 8.5-FPM**: `/etc/php/8.5/fpm/conf.d/99-security.ini`
+- **Hardening Nginx**: `/etc/nginx/conf.d/99-security.conf` & `/etc/nginx/snippets/security-headers.conf`
+- **Hardening MySQL**: `/etc/mysql/mysql.conf.d/99-security.cnf`
+- **Hardening Docker Daemon**: `/etc/docker/daemon.json`
+- **Proteksi Docker + UFW**: `/etc/ufw/after.rules` (`DOCKER-USER`)
+- **Jail Fail2Ban**: `/etc/fail2ban/jail.d/server-hardening.local`
+
+> **Catatan Laravel / Process (Mode `native` / `full`):** Fungsi `exec`, `shell_exec`, `system`, `proc_open`, dll. dinonaktifkan pada PHP-FPM demi mencegah webshell RCE. Jika aplikasi membutuhkan `proc_open`, sesuaikan `disable_functions` di `/etc/php/8.5/fpm/conf.d/99-security.ini` lalu jalankan `sudo systemctl reload php8.5-fpm`.
+>
+> **Catatan Mode Hybrid (`docker-proxy`):** Selalu bind port container ke `127.0.0.1` (contoh: `127.0.0.1:8081:80` di `compose.yml`) agar hanya bisa diakses melalui Nginx host.
