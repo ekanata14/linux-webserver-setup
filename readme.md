@@ -1,195 +1,213 @@
 # Linux Web Server Setup
 
-Installer otomatis berbasis Bash untuk menyiapkan **Web Server Ubuntu 22.04 / 24.04 LTS** (Production VPS maupun WSL2) yang sudah dilengkapi *security hardening* sejak instalasi pertama.
+Automated Bash provisioning and security-hardening scripts for **Ubuntu 22.04 / 24.04 LTS** (Production VPS and WSL2), built around two clean deployment paths: a **Standard Native Stack** and a **Lightweight Docker Hybrid Stack**.
 
 ---
 
-## Latar Belakang
+## Background
 
-Menyiapkan server web dari nol secara manual sering memakan waktu dan rawan celah keamanan—seperti versi PHP yang tertinggal patch CVE, password database standar yang lemah, panel phpMyAdmin yang terbuka bebas untuk bot, atau port container Docker yang tanpa sadar membypass firewall UFW.
+Setting up a Linux web server manually is repetitive and prone to security misconfigurations—such as outdated PHP builds vulnerable to known CVEs, weak default database passwords, publicly exposed phpMyAdmin panels, or Docker containers silently bypassing UFW firewall rules.
 
-Repositori ini dibuat untuk menyatukan proses instalasi tersebut menjadi **satu script yang rapi, konsisten, dan aman secara default**:
-- Menggunakan **PHP 8.5 terbaru (`>= 8.5.14`)** beserta mitigasi FastCGI/Nginx untuk menutup CVE kritikal, serta update keamanan otomatis lewat `unattended-upgrades`.
-- Memverifikasi integritas package (*SHA-384* untuk Composer, *SHA-256* untuk phpMyAdmin) dan men-generate kredensial acak secara otomatis.
-- Menyediakan pilihan arsitektur **Native PHP 8.5**, **Hybrid Ringan (Nginx Host + Docker)**, maupun **Full Stack**—ditambah script modular untuk isolasi website, WAF/Cloudflare, CrowdSec IDS, backup terenkripsi, dan audit keamanan berkala.
-
----
-
-## Pilih Arsitektur Anda (`--stack`)
-
-| Komponen | `native` *(Default)* | `docker-proxy` *(Hybrid Ringan)* | `full` |
-| --- | :---: | :---: | :---: |
-| **Nginx** *(Hardened + Security Headers + Rate Limit)* | ✅ | ✅ *(Reverse Proxy)* | ✅ |
-| **PHP 8.5-FPM** *(`>= 8.5.14`, CVE-patched)* | ✅ | *(di container)* | ✅ |
-| **MySQL Server** *(Bind `127.0.0.1`, password acak)* | ✅ | *(di container)* | ✅ |
-| **Composer** & **NVM `v0.42.0` + Node.js LTS** | ✅ | *(di container)* | ✅ |
-| **phpMyAdmin `5.2.3`** *(Opsional)* | Opsional | ❌ | Opsional |
-| **Docker Engine & Compose** + **UFW `DOCKER-USER`** | ❌ | ✅ | ✅ |
-| **Hardening OS** *(UFW, Fail2Ban, Auto-Patch, SSH, Sysctl, Certbot)* | ✅ *(mode `server`)* | ✅ *(mode `server`)* | ✅ *(mode `server`)* |
-
-> **Kapan pilih mana?**
-> - **`native`**: Cocok untuk aplikasi PHP/Laravel langsung di host tanpa container.
-> - **`docker-proxy` (Hybrid Ringan)**: Cocok jika aplikasi & database berjalan di Docker—host tetap bersih karena hanya menjalankan Nginx (reverse proxy + SSL) dan Docker.
-> - **`full`**: Jika butuh keduanya sekaligus.
+This repository consolidates server provisioning into a single, repeatable, security-first workflow:
+- Installs **CVE-patched PHP 8.5 (`>= 8.5.14`)** with FastCGI request-smuggling defenses (`fastcgi_keep_conn off`) and automatic security patching via `unattended-upgrades`.
+- Verifies third-party downloads (**SHA-384** for Composer, **SHA-256** for phpMyAdmin `5.2.3`) and generates strong random credentials stored with `chmod 600`.
+- Separates provisioning cleanly into **two universes**—**Native** vs. **Docker Hybrid**—alongside modular scripts for site isolation, WAF/Cloudflare lockdown, CrowdSec IDS/IPS, encrypted backups, and regular security audits.
 
 ---
 
-## Mulai Cepat (Quick Start)
+## Choose Your Universe
 
-### 1. Download & Siapkan Script
+| Feature / Component | Universe 1: Standard (`native`) | Universe 2: Docker Hybrid (`docker-proxy`) |
+| --- | :---: | :---: |
+| **Host Role** | Full application & database host | Lightweight Nginx reverse proxy + Docker host |
+| **PHP 8.5-FPM** (`>= 8.5.14` + `99-security.ini`) | ✅ Installed on host | Runs inside containers |
+| **MySQL Server** (`127.0.0.1`, hardened) | ✅ Installed on host | Runs inside containers |
+| **Composer & NVM (`v0.42.0`) + Node.js LTS** | ✅ Installed on host | Runs inside containers |
+| **phpMyAdmin `5.2.3`** (optional) | ✅ Optional | ❌ |
+| **Nginx** (hardened + security headers + rate limits) | ✅ | ✅ *(Reverse Proxy)* |
+| **Docker Engine & Compose** + **UFW `DOCKER-USER` guard** | ❌ *(use `--stack full` for both)* | ✅ |
+| **OS Hardening** (UFW, Fail2Ban, Auto-Patch, SSH, Sysctl) | ✅ *(in `server` mode)* | ✅ *(in `server` mode)* |
+
+---
+
+## Prerequisites & Initial Download
+
 ```bash
 git clone https://github.com/ekanata14/linux-webserver-setup.git
 cd linux-webserver-setup
 chmod +x setup.sh scripts/*.sh
 ```
 
-### 2. Jalankan Sesuai Kebutuhan
+---
 
-- **Server Production — Native PHP 8.5 + Domain & SSL:**
+## Universe 1: Standard Native Stack (`--stack native`)
+
+Use this path when running **PHP 8.5 / Laravel / Node.js / MySQL directly on the Ubuntu host** without containers.
+
+### 1. Run Installation
+
+- **Production Server (Default IP / No Domain Yet):**
   ```bash
-  ./setup.sh --mode server --domain example.com --email admin@example.com
+  ./setup.sh --mode server
   ```
-- **Server Production — Hybrid Ringan (Nginx Proxy + Docker) + Domain & SSL:**
-  ```bash
-  ./setup.sh --mode server --stack docker-proxy --domain example.com --email admin@example.com
-  ```
-- **Server Production — Tanpa Domain Dulu (dengan phpMyAdmin di `/pma-admin`):**
+- **Production Server with phpMyAdmin** *(protected behind HTTP Basic Auth & rate limiting at `/pma-admin`)*:
   ```bash
   ./setup.sh --mode server --with-phpmyadmin
   ```
-- **Development Lokal (WSL2):**
+- **Local Development (WSL2):**
   ```bash
   ./setup.sh --mode wsl
   ```
+  *(Enables phpMyAdmin at `/phpmyadmin` and skips UFW, Fail2Ban, SSH, and Sysctl hardening.)*
 
-### 3. Cek Hasil Instalasi
+### 2. Post-Install Steps
 ```bash
-source ~/.bashrc            # Mengaktifkan nvm, node, & npm (mode native/full)
-cat ~/.server_credentials   # Melihat password MySQL & Basic Auth phpMyAdmin (chmod 600)
+source ~/.bashrc            # Enable nvm, node, and npm in your shell
+cat ~/.server_credentials   # View generated MySQL & phpMyAdmin passwords (chmod 600)
+```
+
+### 3. Optional Later: Adding a Site, Domain, & SSL
+When you are ready to attach a domain and enable HTTPS, provision an isolated site (dedicated OS deploy user, isolated PHP 8.5-FPM pool with `open_basedir`, Nginx vhost, and optional Certbot SSL):
+```bash
+# HTTP only (no SSL yet)
+sudo ./scripts/add-site.sh --domain app.example.com
+
+# With automatic Let's Encrypt HTTPS
+sudo ./scripts/add-site.sh --domain app.example.com --email admin@example.com
+
+# If your web root has no public/ subdirectory
+sudo ./scripts/add-site.sh --domain web.example.com --doc-root .
 ```
 
 ---
 
-## Opsi Lengkap [`setup.sh`](setup.sh)
+## Universe 2: Docker Hybrid Stack (`--stack docker-proxy`)
 
-| Opsi | Nilai / Default | Fungsi |
-| --- | --- | --- |
-| `--mode` | `auto` \| `server` \| `wsl` | `auto` mendeteksi otomatis apakah berjalan di server atau WSL2 |
-| `--stack` | `native` \| `docker-proxy` \| `full` | Memilih paket stack yang dipasang di host |
-| `--domain` | `<domain>` | Mengatur `server_name` Nginx dan domain SSL Certbot |
-| `--email` | `<email>` | Email untuk SSL Let's Encrypt otomatis *(memerlukan `--domain`)* |
-| `--with-phpmyadmin` | *(flag)* | Memasang phpMyAdmin `5.2.3` *(default: aktif di `wsl`, nonaktif di `server` & `docker-proxy`)* |
-| `--no-phpmyadmin` | *(flag)* | Melewati instalasi phpMyAdmin |
-| `--no-nvm` | *(flag)* | Melewati instalasi NVM & Node.js LTS |
-| `--ssh-port` | `22` | Port SSH yang diizinkan pada firewall UFW |
-| `-h`, `--help` | *(flag)* | Menampilkan panduan singkat di terminal |
+Use this path when running **apps and databases inside Docker containers**. The host stays minimal and clean: only **Nginx (reverse proxy)**, **Docker Engine & Compose**, and **OS security hardening** are installed on the host—no PHP, MySQL, Composer, or NVM on the host OS.
 
----
+> Want both native host tools and Docker? Pass `--stack full` instead of `--stack docker-proxy`.
 
-## Panduan Mode Hybrid Ringan (Docker + Nginx)
-
-Jika Anda memilih `--stack docker-proxy` (atau `--stack full`), script akan memasang **Docker Engine (`docker-ce`)** dan **Docker Compose Plugin** dari repository resmi Docker, lengkap dengan:
-- Hardening daemon di `/etc/docker/daemon.json` (`no-new-privileges`, `live-restore`, rotasi log `10m` x `3`).
-- Aturan `DOCKER-USER` di `/etc/ufw/after.rules` agar port container tidak membypass firewall UFW.
-
-### Langkah Deploy Aplikasi Docker
-1. **Verifikasi Docker terpasang:**
-   ```bash
-   sudo docker --version
-   sudo docker compose version
-   ```
-   *(Demi keamanan, user tidak otomatis dimasukkan ke grup `docker` karena setara akses `root`. Jika tetap diperlukan: `sudo usermod -aG docker $USER && newgrp docker`.)*
-
-2. **Bind port container hanya ke `127.0.0.1`** di `compose.yml`:
-   ```yaml
-   services:
-     app:
-       image: nginx:alpine
-       ports:
-         - "127.0.0.1:8081:80"
-       restart: unless-stopped
-   ```
-   ```bash
-   sudo docker compose up -d
-   ```
-
-3. **Sambungkan Domain & SSL lewat Nginx Host:**
-   ```bash
-   sudo ./scripts/add-site.sh --domain app.example.com --proxy-port 8081 --email admin@example.com
-   ```
-
----
-
-## Script Keamanan & Operasional (`scripts/`)
-
-Gunakan script modular berikut setelah instalasi awal sesuai kebutuhan server Anda:
-
-### 1. Tambah Website / Domain — [`scripts/add-site.sh`](scripts/add-site.sh)
-- **Mode Native PHP 8.5** *(user OS terpisah, pool PHP-FPM terisolasi, `open_basedir`, & SSL)*:
-  ```bash
-  sudo ./scripts/add-site.sh --domain api.example.com --email admin@example.com
-  # Jika root website tanpa subfolder public/:
-  sudo ./scripts/add-site.sh --domain web.example.com --doc-root . --email admin@example.com
-  ```
-- **Mode Hybrid Docker** *(Nginx reverse proxy ke container localhost + WebSocket + SSL)*:
-  ```bash
-  sudo ./scripts/add-site.sh --domain app.example.com --proxy-port 8081 --email admin@example.com
-  ```
-
-### 2. WAF & Cloudflare Lockdown — [`scripts/waf-cloudflare.sh`](scripts/waf-cloudflare.sh)
-- **Kunci Origin Server ke IP Cloudflare** *(port 80/443 hanya menerima trafik Cloudflare + real IP visitor + cron sinkronisasi mingguan)*:
-  ```bash
-  sudo ./scripts/waf-cloudflare.sh --cloudflare-lockdown --install-cron
-  ```
-- **Pasang ModSecurity WAF + OWASP Core Rule Set**:
-  ```bash
-  sudo ./scripts/waf-cloudflare.sh --modsecurity            # Mode pantau (DetectionOnly)
-  sudo ./scripts/waf-cloudflare.sh --modsecurity --enforce  # Mode blokir penuh (On)
-  ```
-
-### 3. Deteksi & Blokir Intrusi (CrowdSec) — [`scripts/setup-crowdsec.sh`](scripts/setup-crowdsec.sh)
-Memasang CrowdSec Engine + Nginx Bouncer untuk memblokir IP penyerang secara otomatis:
+### 1. Run Installation
 ```bash
-# Tanpa Telegram (cek log/ban lewat: sudo cscli decisions list)
+./setup.sh --mode server --stack docker-proxy
+```
+
+What this configures for Docker security:
+- **Hardened Docker Daemon (`/etc/docker/daemon.json`)**: Enables `no-new-privileges: true`, `live-restore: true`, and `json-file` log rotation (`10m` max size, `3` files).
+- **UFW Anti-Bypass Guard (`DOCKER-USER`)**: Appends `DOCKER-USER` rules to `/etc/ufw/after.rules` so published container ports do not bypass UFW.
+- **Least-Privilege Access**: Your user is not added to the `docker` group automatically (since `docker` group access is root-equivalent). Use `sudo docker ...`, or opt in explicitly:
+  ```bash
+  sudo usermod -aG docker $USER
+  newgrp docker
+  ```
+
+### 2. Run Your Containerized App
+Verify Docker & Compose, then bind container ports to **`127.0.0.1` only** in `compose.yml` so they are never directly exposed to the public internet:
+```bash
+sudo docker --version
+sudo docker compose version
+```
+
+Example `compose.yml`:
+```yaml
+services:
+  app:
+    image: nginx:alpine
+    ports:
+      - "127.0.0.1:8081:80"
+    restart: unless-stopped
+```
+```bash
+sudo docker compose up -d
+```
+
+### 3. Optional Later: Adding a Domain & SSL Reverse Proxy
+When you are ready to map a domain (and optionally SSL) to your container:
+```bash
+# Reverse proxy over HTTP (no SSL yet)
+sudo ./scripts/add-site.sh --domain app.example.com --proxy-port 8081
+
+# Reverse proxy + automatic Let's Encrypt HTTPS
+sudo ./scripts/add-site.sh --domain app.example.com --proxy-port 8081 --email admin@example.com
+```
+
+---
+
+## CLI Reference: [`setup.sh`](setup.sh)
+
+| Option | Values / Default | Description |
+| --- | --- | --- |
+| `--mode` | `auto` \| `server` \| `wsl` | Target environment (`auto` detects Server vs. WSL2 via `/proc/version`) |
+| `--stack` | `native` \| `docker-proxy` \| `full` | Host stack profile (`native` by default) |
+| `--with-phpmyadmin` | *(flag)* | Install phpMyAdmin `5.2.3` *(default: off in `server`/`docker-proxy`, on in `wsl`)* |
+| `--no-phpmyadmin` | *(flag)* | Skip phpMyAdmin installation |
+| `--no-nvm` | *(flag)* | Skip NVM & Node.js LTS installation |
+| `--ssh-port` | `22` | SSH port allowed through UFW |
+| `--domain` | `<domain>` | *(Optional)* Set initial Nginx `server_name` |
+| `--email` | `<email>` | *(Optional)* Issue Let's Encrypt SSL via Certbot during setup (requires `--domain`) |
+| `-h`, `--help` | *(flag)* | Show CLI help |
+
+---
+
+## Additional Security & Operations Scripts (`scripts/`)
+
+These modular scripts work across both universes and can be added whenever needed:
+
+### 1. WAF & Cloudflare Origin Lockdown — [`scripts/waf-cloudflare.sh`](scripts/waf-cloudflare.sh)
+```bash
+# Restrict UFW ports 80/443 to Cloudflare IPs only + enable CF-Connecting-IP + weekly sync cron
+sudo ./scripts/waf-cloudflare.sh --cloudflare-lockdown --install-cron
+
+# Install ModSecurity v3 + OWASP Core Rule Set (starts in DetectionOnly mode)
+sudo ./scripts/waf-cloudflare.sh --modsecurity
+
+# Switch ModSecurity to full blocking mode (SecRuleEngine On)
+sudo ./scripts/waf-cloudflare.sh --modsecurity --enforce
+```
+
+### 2. CrowdSec IDS/IPS — [`scripts/setup-crowdsec.sh`](scripts/setup-crowdsec.sh)
+Automatically detects and blocks SSH/HTTP attackers using CrowdSec + Nginx bouncer:
+```bash
+# Without Telegram alerts (inspect bans anytime via: sudo cscli decisions list)
 sudo ./scripts/setup-crowdsec.sh
 
-# Dengan notifikasi Telegram real-time
+# With real-time Telegram ban alerts
 sudo ./scripts/setup-crowdsec.sh --telegram-token "<BOT_TOKEN>" --telegram-chat "<CHAT_ID>"
 ```
 
-### 4. Backup Terenkripsi Otomatis (Restic AES-256) — [`scripts/backup-encrypted.sh`](scripts/backup-encrypted.sh)
-Mem-backup MySQL (`mysqldump`), `/var/www`, `/etc/nginx`, `/etc/php`, dan `/etc/letsencrypt` dengan retensi **7 harian, 4 mingguan, 6 bulanan**:
+### 3. Encrypted Backups (Restic AES-256) — [`scripts/backup-encrypted.sh`](scripts/backup-encrypted.sh)
+Backs up MySQL dumps (`--single-transaction`), `/var/www`, `/etc/nginx`, `/etc/php`, and `/etc/letsencrypt` with **7 daily, 4 weekly, 6 monthly** retention:
 ```bash
-# Backup lokal ke /var/backups/restic-repo + jadwal harian jam 02:00
+# Local encrypted repository (/var/backups/restic-repo) + daily 02:00 cron
 sudo ./scripts/backup-encrypted.sh --init --install-cron
 
-# Backup ke server lain via SFTP
+# Remote backup server via SFTP
 sudo ./scripts/backup-encrypted.sh --repo "sftp:user@backup-host:/home/user/restic-repo" --init --install-cron
 
-# Backup ke S3 / Cloudflare R2
+# S3 or Cloudflare R2
 sudo ./scripts/backup-encrypted.sh --repo "s3:https://s3.ap-southeast-1.amazonaws.com/bucket/srv" --init --install-cron
 ```
-> **Penting:** Simpan salinan password enkripsi dari `/root/.restic_env` di tempat aman di luar server agar backup selalu bisa di-restore.
+> **Important:** Store a copy of `/root/.restic_env` (`RESTIC_PASSWORD`) off-server (e.g., in a password manager). Without it, encrypted backups cannot be restored.
 
-### 5. Audit Keamanan & CVE — [`scripts/security-audit.sh`](scripts/security-audit.sh)
-Mengecek versi PHP 8.5 (`>= 8.5.14`), status firewall/DOCKER-USER, Fail2Ban, CrowdSec, port terbuka, masa aktif SSL, `composer audit`, `npm audit`, serta audit sistem Lynis:
+### 4. Security & CVE Audit — [`scripts/security-audit.sh`](scripts/security-audit.sh)
+Checks PHP 8.5 CVE patch level (`>= 8.5.14`), UFW / `DOCKER-USER`, Fail2Ban, CrowdSec, listening ports, SSL certificate expiration, `composer audit`, `npm audit`, and Lynis system hardening score:
 ```bash
 sudo ./scripts/security-audit.sh
-sudo ./scripts/security-audit.sh --no-lynis   # Audit cepat tanpa Lynis
+sudo ./scripts/security-audit.sh --no-lynis   # Quick audit without Lynis
 ```
 
 ---
 
-## Lokasi File Penting
+## Key Configuration Paths
 
-| Komponen | Lokasi File |
+| Component | Path |
 | --- | --- |
-| Kredensial instalasi | `~/.server_credentials` (`chmod 600`) |
-| Hardening PHP 8.5-FPM | `/etc/php/8.5/fpm/conf.d/99-security.ini` |
-| Hardening Nginx | `/etc/nginx/conf.d/99-security.conf` & `/etc/nginx/snippets/security-headers.conf` |
-| Hardening MySQL | `/etc/mysql/mysql.conf.d/99-security.cnf` |
-| Hardening Docker & UFW | `/etc/docker/daemon.json` & `/etc/ufw/after.rules` |
-| Jail Fail2Ban | `/etc/fail2ban/jail.d/server-hardening.local` |
-| Password Enkripsi Restic | `/root/.restic_env` (`chmod 600`) |
+| Generated credentials | `~/.server_credentials` (`chmod 600`) |
+| PHP 8.5-FPM hardening | `/etc/php/8.5/fpm/conf.d/99-security.ini` |
+| Nginx security & headers | `/etc/nginx/conf.d/99-security.conf` & `/etc/nginx/snippets/security-headers.conf` |
+| MySQL hardening | `/etc/mysql/mysql.conf.d/99-security.cnf` |
+| Docker daemon & UFW guard | `/etc/docker/daemon.json` & `/etc/ufw/after.rules` |
+| Fail2Ban jails | `/etc/fail2ban/jail.d/server-hardening.local` |
+| Restic encryption env | `/root/.restic_env` (`chmod 600`) |
 
-> **Catatan Laravel / `proc_open`:** Pada mode `server` (`native`/`full`), fungsi berbahaya (`exec`, `shell_exec`, `system`, `proc_open`, dll.) dinonaktifkan di PHP-FPM. Jika aplikasi membutuhkannya, sesuaikan `disable_functions` di `/etc/php/8.5/fpm/conf.d/99-security.ini` lalu jalankan `sudo systemctl reload php8.5-fpm`.
+> **Laravel / `proc_open` Note (Universe 1 in `server` mode):** Dangerous functions (`exec`, `shell_exec`, `system`, `proc_open`, etc.) are disabled in PHP-FPM to mitigate webshell RCE. If your application requires `proc_open`, edit `disable_functions` in `/etc/php/8.5/fpm/conf.d/99-security.ini` and run `sudo systemctl reload php8.5-fpm`.
